@@ -6,6 +6,7 @@ rust-version = "1.88"
 description = "One client for several AI protocols: OpenAI compatible, Anthropic compatible and LM Studio"
 repository = "https://github.com/mad-app-dev/ai-bridge"
 publish = false
+license = "MIT OR Apache-2.0"
 
 [dependencies]
 base64 = "0.22"
