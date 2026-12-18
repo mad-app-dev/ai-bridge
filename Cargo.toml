@@ -1,0 +1,20 @@
+[package]
+name = "ai-bridge"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+description = "One client for several AI protocols: OpenAI compatible, Anthropic compatible and LM Studio"
+repository = "https://github.com/mad-app-dev/ai-bridge"
+publish = false
+
+[dependencies]
+base64 = "0.22"
+log = "0.4"
+reqwest = { version = "0.13", features = ["socks", "json", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+futures-util = { version = "0.3", default-features = false }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time"] }
