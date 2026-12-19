@@ -61,10 +61,11 @@ impl Service {
         !self.kind().describes_models() || self.find_model(id).is_none_or(|model| model.reasoning)
     }
 
+    /// Not known to refuse streaming. Streaming is part of the protocols themselves, so a
+    /// list that says nothing about models, or a model the stored list does not mention
+    /// (no list was fetched yet), is assumed to stream.
     pub fn can_model_stream(&self, id: &str) -> bool {
-        // Streaming is part of the protocols themselves, so a list that says nothing
-        // about models is assumed to mean yes.
-        !self.kind().describes_models() || self.find_model(id).is_some_and(|model| model.streaming)
+        !self.kind().describes_models() || self.find_model(id).is_none_or(|model| model.streaming)
     }
 
     pub fn offers_model_for_text(&self, model: &ModelInfo) -> bool {
@@ -254,6 +255,8 @@ mod tests {
         assert!(!described.may_model_reason("m"));
         assert!(described.may_model_reason("unlisted"));
         assert!(!described.can_model_stream("m"));
+        assert!(described.can_model_stream("unlisted"));
+        assert!(Service::new(ProviderKind::LmStudio).can_model_stream("any"));
         assert!(!described.offers_model_for_images(&silent));
         assert!(!described.has_usable_model_list());
 
