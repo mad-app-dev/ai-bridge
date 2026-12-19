@@ -27,6 +27,9 @@ pub enum Error {
     Proxy(String),
     #[error("the service could not be reached: {0}")]
     Unreachable(String),
+    /// An `https` address was asked for on Android before [`crate::android`] was set up.
+    #[error("secure connections are not set up on this platform yet")]
+    NotInitialized,
     /// Anything else, in the service's own words.
     #[error("{0}")]
     Service(String),
@@ -44,6 +47,7 @@ impl Error {
             Error::Timeout => "timeout",
             Error::Proxy(_) => "proxy",
             Error::Unreachable(_) => "unreachable",
+            Error::NotInitialized => "notInitialized",
             Error::Service(_) => "service",
         }
     }

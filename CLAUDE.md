@@ -32,6 +32,9 @@ API stays free of application concerns (no UI texts, no settings files, no key s
 - A part a service wants back unchanged travels as `Opaque`, tagged with its protocol.
 - The stored model list may only veto the reasoning switch, never be required for it.
 - A connection without a proxy ignores the system proxy settings.
+- On Android an `https` request before `android::init_*` is `Error::NotInitialized`, never
+  the panic of `rustls-platform-verifier`; check with `cargo clippy --target
+  aarch64-linux-android` (the C compiler of the NDK in `CC_aarch64_linux_android`).
 - Reasoning models stream their thinking apart from the answer; it is never part of it.
 - Tests use the loopback interface only. Public types are `#[non_exhaustive]` where they
   are expected to grow.

@@ -24,6 +24,8 @@
 //! [`AiClient::chat`] returns the text of the answer, [`AiClient::complete`] also the tool
 //! calls. A request is cancelled by dropping its future.
 
+#[cfg(target_os = "android")]
+pub mod android;
 mod chat;
 mod client;
 mod diagnosis;

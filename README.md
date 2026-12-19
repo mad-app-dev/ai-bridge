@@ -134,6 +134,25 @@ wants to see again, such as signed thinking.
 
 A command line check of any service lives in [`examples/ask.rs`](examples/ask.rs).
 
+## Android
+
+Certificates of `https` services are checked by the system, which Rust reaches through the
+JVM. Before the first such request, hand the crate the application context once, for
+example from the first native call of the app:
+
+```rust,ignore
+ai_bridge::android::init_with_env(&mut env, context)?;
+```
+
+`ai_bridge::android::jni` is the version of the JNI bindings this call takes. Until it is
+made, requests to `https` addresses fail with `Error::NotInitialized`; plain `http`, such as
+LM Studio on the local network, works without it.
+
+The app also needs the small Kotlin part of
+[rustls-platform-verifier](https://github.com/rustls/rustls-platform-verifier#android):
+add its Maven repository and the `rustls:rustls-platform-verifier` dependency to the Gradle
+build as its readme describes, and keep its classes from being removed by R8.
+
 ## Development
 
 ```sh

@@ -319,6 +319,10 @@ impl AiClient {
         connect: Duration,
         read: Duration,
     ) -> Result<Exchange<'a>, Error> {
+        #[cfg(target_os = "android")]
+        if !crate::android::is_initialized() && is_secure(&connection.service.url) {
+            return Err(Error::NotInitialized);
+        }
         let mut builder = reqwest::Client::builder()
             .connect_timeout(connect)
             .read_timeout(read)
@@ -339,6 +343,14 @@ impl AiClient {
             wire: connection.service.kind().protocol().wire(),
         })
     }
+}
+
+/// Whether the address needs certificate checks.
+#[cfg(any(target_os = "android", test))]
+fn is_secure(url: &str) -> bool {
+    url.trim_start()
+        .get(..6)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("https:"))
 }
 
 impl Exchange<'_> {
@@ -509,4 +521,18 @@ fn unfenced(text: &str) -> &str {
         .and_then(|rest| rest.split_once('\n'))
         .map(|(_, body)| body.trim());
     inner.unwrap_or(text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_secure;
+
+    #[test]
+    fn only_https_addresses_need_certificate_checks() {
+        assert!(is_secure("https://api.example.com/v1"));
+        assert!(is_secure("  HTTPS://api.example.com"));
+        assert!(!is_secure("http://192.0.2.1:1234"));
+        assert!(!is_secure("https"));
+        assert!(!is_secure(""));
+    }
 }
