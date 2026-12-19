@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use ai_bridge::{
     AiClient, ChatRequest, Connection, Error, ProviderKind, ProxyConfig, ProxyKind, ReasoningLevel,
-    Service, StreamEvent, Timeouts,
+    Service, StreamEvent, Timeouts, Tool,
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
@@ -266,4 +266,79 @@ async fn gives_up_on_a_silent_service() {
 
     assert_eq!(result, Err(Error::Timeout));
     holder.abort();
+}
+
+#[tokio::test]
+async fn collects_a_streamed_tool_call() {
+    let body = sse(&[
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"weather","arguments":"{\"city\":"}}]}}]}"#,
+        r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"Paris\"}"}}]}}]}"#,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#,
+        "[DONE]",
+    ]);
+    let server = serve(vec![(200, "text/event-stream", body)]).await;
+    let service = service(ProviderKind::OpenAiCompatible, &server.url);
+    let request = ChatRequest::user("m", "p").with_tool(Tool::new(
+        "weather",
+        "Weather of a city",
+        serde_json::json!({"type": "object"}),
+    ));
+
+    let answer = AiClient::new()
+        .complete(&Connection::new(&service), &request, |_| {})
+        .await
+        .unwrap();
+
+    assert_eq!(answer.text, "");
+    assert_eq!(answer.tool_calls[0].name, "weather");
+    assert_eq!(answer.tool_calls[0].arguments["city"], "Paris");
+}
+
+#[tokio::test]
+async fn drops_a_refused_temperature_and_remembers_it() {
+    let refusal = r#"{"error":{"message":"`temperature` is deprecated for this model."}}"#;
+    let answer = r#"{"content":[{"type":"text","text":"ok"}]}"#;
+    let json = "application/json";
+    let server = serve(vec![
+        (400, json, refusal.into()),
+        (200, json, answer.into()),
+        (200, json, answer.into()),
+    ])
+    .await;
+    let service = service(ProviderKind::AnthropicCompatible, &server.url);
+    let client = AiClient::new();
+    let request = ChatRequest::user("m", "p")
+        .with_temperature(0.5)
+        .with_stream(false);
+
+    for _ in 0..2 {
+        let (result, _) = ask(&client, &service, request.clone()).await;
+        assert_eq!(result.as_deref(), Ok("ok"));
+    }
+
+    let requests = server.requests.lock().unwrap();
+    let sent: Vec<bool> = requests
+        .iter()
+        .map(|request| request.contains("\"temperature\":0.5"))
+        .collect();
+    assert_eq!(sent, [true, false, false]);
+}
+
+#[tokio::test]
+async fn a_json_answer_is_unwrapped_or_refused() {
+    let reply = |text: &str| serde_json::json!({"choices":[{"message":{"content": text}}]});
+    let json = "application/json";
+    let server = serve(vec![
+        (200, json, reply("```json\n{\"a\": 1}\n```").to_string()),
+        (200, json, reply("Sure! {\"a\": 1}").to_string()),
+    ])
+    .await;
+    let service = service(ProviderKind::OpenAiCompatible, &server.url);
+    let client = AiClient::new();
+    let request = ChatRequest::user("m", "p").with_json().with_stream(false);
+
+    let (fenced, _) = ask(&client, &service, request.clone()).await;
+    assert_eq!(fenced.as_deref(), Ok("{\"a\": 1}"));
+    let (chatty, _) = ask(&client, &service, request).await;
+    assert!(matches!(chatty, Err(Error::NotJson(_))), "{chatty:?}");
 }

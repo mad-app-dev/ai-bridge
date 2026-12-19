@@ -41,7 +41,7 @@ impl Service {
     pub fn normalize(&mut self) {
         let kind = self.kind();
         self.kind_id = kind.id().into();
-        if !kind.custom_url() || self.url.trim().is_empty() {
+        if self.url.trim().is_empty() {
             self.url = kind.base_url().into();
         }
     }
@@ -111,8 +111,10 @@ impl ServiceBook {
         let services = ProviderKind::ALL
             .into_iter()
             .map(|kind| {
-                // Matched on the exact id: an unknown one must not pass for the fallback.
-                let found = loaded.iter().position(|s| s.kind_id == kind.id());
+                // An unknown id must not pass for the fallback.
+                let found = loaded
+                    .iter()
+                    .position(|s| ProviderKind::find(&s.kind_id) == Some(kind));
                 let mut service = match found {
                     Some(index) => loaded.swap_remove_first(index),
                     None => Service::new(kind),
@@ -208,17 +210,17 @@ mod tests {
     }
 
     #[test]
-    fn a_fixed_address_is_restored_and_an_editable_one_is_kept() {
+    fn any_address_is_kept_and_a_missing_one_is_restored() {
         let book = ServiceBook::from_json(
             r#"[{"type":"deepseek","url":"http://elsewhere"},
-                {"type":"openai","url":"http://gateway/v1"},
+                {"type":"claude","url":"http://gateway","apiKey":"k"},
                 {"type":"lmstudio","url":"  "}]"#,
         );
-        assert_eq!(
-            book.get(ProviderKind::DeepSeek).url,
-            "https://api.deepseek.com"
-        );
-        assert_eq!(book.get(ProviderKind::OpenAi).url, "http://gateway/v1");
+        assert_eq!(book.get(ProviderKind::DeepSeek).url, "http://elsewhere");
+        let anthropic = book.get(ProviderKind::Anthropic);
+        assert_eq!(anthropic.kind_id, "anthropic");
+        assert_eq!(anthropic.url, "http://gateway");
+        assert_eq!(anthropic.api_key, "k");
         assert_eq!(
             book.get(ProviderKind::LmStudio).url,
             "http://localhost:1234"

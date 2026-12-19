@@ -17,6 +17,10 @@ pub enum Error {
     NoReasoning(String),
     #[error("the model cannot be shown an image: {0}")]
     NoVision(String),
+    /// A JSON answer was asked for and this came instead, typically cut off at the output
+    /// limit.
+    #[error("the model did not answer in JSON: {0}")]
+    NotJson(String),
     #[error("the service did not answer in time")]
     Timeout,
     #[error("the proxy could not be reached: {0}")]
@@ -36,6 +40,7 @@ impl Error {
             Error::Empty => "empty",
             Error::NoReasoning(_) => "noReasoning",
             Error::NoVision(_) => "noVision",
+            Error::NotJson(_) => "notJson",
             Error::Timeout => "timeout",
             Error::Proxy(_) => "proxy",
             Error::Unreachable(_) => "unreachable",

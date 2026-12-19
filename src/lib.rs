@@ -21,7 +21,8 @@
 //! # }
 //! ```
 //!
-//! A request is cancelled by dropping its future.
+//! [`AiClient::chat`] returns the text of the answer, [`AiClient::complete`] also the tool
+//! calls. A request is cancelled by dropping its future.
 
 mod chat;
 mod client;
@@ -35,7 +36,10 @@ mod proxy;
 mod reasoning;
 mod service;
 
-pub use chat::{ChatRequest, Image, Message, Part, Role, StreamEvent};
+pub use chat::{
+    Answer, ChatRequest, Image, Message, Opaque, Part, ResponseFormat, Role, StreamEvent, Tool,
+    ToolCall, ToolChoice, ToolResult,
+};
 pub use client::{AiClient, Connection, Probe, Timeouts};
 pub use error::Error;
 pub use model::ModelInfo;

@@ -17,6 +17,8 @@ API stays free of application concerns (no UI texts, no settings files, no key s
   the enum and to `ALL`: stored configurations keep that order.
 - `protocol/` - one module per wire protocol implementing `Wire`. A new protocol is a new
   module plus a `Protocol` variant.
+- `protocol/mod.rs` - also `Tuning`: what is given up when a service refuses a setting.
+- `chat.rs` - the request, the answer and their parts.
 - `client.rs` - sending, streaming, probing, the reasoning fallback chain.
 - `diagnosis.rs` - what a refusal means. Status codes are not enough: services spend 400,
   403 and one error code on different refusals, so the body decides.
@@ -26,6 +28,8 @@ API stays free of application concerns (no UI texts, no settings files, no key s
 ## Things to keep
 
 - A wording added to `refuses_reasoning` or `refuses_images` must also name the feature.
+- Every step of `Tuning::adjust` is taken at most once, so a refused request cannot loop.
+- A part a service wants back unchanged travels as `Opaque`, tagged with its protocol.
 - The stored model list may only veto the reasoning switch, never be required for it.
 - A connection without a proxy ignores the system proxy settings.
 - Reasoning models stream their thinking apart from the answer; it is never part of it.

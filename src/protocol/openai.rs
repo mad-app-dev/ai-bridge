@@ -1,10 +1,14 @@
 use serde_json::{json, Map, Value};
 
-use super::{bearer, trimmed, Delta, Dialect, Thinking, Variant, Wire};
+use super::{
+    answer_of, bearer, opaque, trimmed, Collected, Delta, Dialect, PendingCall, Protocol, Thinking,
+    Tuning, Variant, Wire,
+};
 use crate::diagnosis::{message_of, shorten};
 use crate::model::sort_models;
 use crate::{
-    known_models, ChatRequest, Error, Message, ModelInfo, Part, ProviderKind, ReasoningLevel, Role,
+    known_models, Answer, ChatRequest, Error, Message, ModelInfo, Part, ProviderKind,
+    ReasoningLevel, ResponseFormat, Role, ToolChoice,
 };
 
 /// The llm7.io name of its free tier.
@@ -31,14 +35,16 @@ impl Wire for OpenAiWire {
         request: &ChatRequest,
         variant: Variant,
         stream: bool,
-        max_tokens: Option<u32>,
+        tuning: &Tuning,
     ) -> Value {
-        let mut messages: Vec<Value> = request
-            .system
+        let mut messages: Vec<Value> = tuning
+            .system(request)
             .iter()
             .map(|system| json!({"role": "system", "content": system}))
             .collect();
-        messages.extend(request.messages.iter().map(message));
+        for message in &request.messages {
+            push_message(&mut messages, message);
+        }
         let mut body = json!({
             "model": request.model,
             "messages": messages,
@@ -55,13 +61,27 @@ impl Wire for OpenAiWire {
                 body["thinking"] = json!({"type": if on { "enabled" } else { "disabled" }});
             }
         }
-        if let Some(limit) = max_tokens {
-            body["max_tokens"] = limit.into();
+        if let Some(temperature) = request.temperature {
+            if !tuning.without_temperature {
+                body["temperature"] = number(temperature);
+            }
         }
+        if let Some(limit) = request.max_tokens.or(tuning.limit) {
+            let field = if tuning.completion_tokens {
+                "max_completion_tokens"
+            } else {
+                "max_tokens"
+            };
+            body[field] = limit.into();
+        }
+        if let Some(format) = response_format(request, tuning) {
+            body["response_format"] = format;
+        }
+        add_tools(&mut body, request, tuning);
         body
     }
 
-    fn answer(&self, body: &Value) -> Result<String, Error> {
+    fn answer(&self, body: &Value) -> Result<Collected, Error> {
         if let Some(reported) = message_of(body) {
             return Err(Error::Service(reported));
         }
@@ -71,31 +91,53 @@ impl Wire for OpenAiWire {
                 .ok_or_else(|| Error::Service(shorten(&body.to_string())))?,
             None => return Err(Error::Empty),
         };
-        choices
-            .first()
-            .and_then(|choice| choice.pointer("/message/content"))
-            .and_then(Value::as_str)
-            .filter(|content| !content.trim().is_empty())
-            .map(str::to_string)
-            .ok_or(Error::Empty)
+        let choice = choices.first().ok_or(Error::Empty)?;
+        let mut collected = Collected {
+            truncated: choice["finish_reason"] == "length",
+            ..Collected::default()
+        };
+        if let Some(message) = choice.get("message") {
+            collect(message, &mut collected);
+        }
+        Ok(collected)
     }
 
-    fn delta(&self, payload: &Value) -> Option<Delta> {
+    fn delta(&self, payload: &Value, collected: &mut Collected) -> Option<Delta> {
         if let Some(reported) = message_of(payload) {
             return Some(Delta::Failure(reported));
         }
-        let delta = payload.pointer("/choices/0/delta")?;
-        if let Some(content) = delta.get("content").and_then(Value::as_str) {
-            if !content.is_empty() {
-                return Some(Delta::Text(content.to_string()));
-            }
+        let choice = payload.pointer("/choices/0")?;
+        if choice["finish_reason"] == "length" {
+            collected.truncated = true;
         }
-        // Reasoning models stream their thinking in a field with no agreed name.
-        ["reasoning_content", "reasoning"]
-            .iter()
-            .filter_map(|field| delta.get(*field).and_then(Value::as_str))
-            .any(|thinking| !thinking.is_empty())
-            .then_some(Delta::Thinking)
+        let delta = choice.get("delta")?;
+        let before = collected.text.len();
+        let thinking = collect(delta, collected);
+        if collected.text.len() > before {
+            return Some(Delta::Text(collected.text[before..].to_string()));
+        }
+        thinking.then_some(Delta::Thinking)
+    }
+
+    fn finish(&self, kind: ProviderKind, collected: Collected) -> Answer {
+        let calls: Vec<_> = collected
+            .calls
+            .into_iter()
+            .enumerate()
+            .map(|(position, call)| call.finish(position))
+            .collect();
+        // DeepSeek refuses the next turn of a tool call unless the thinking comes back.
+        let keep = kind.dialect() == Dialect::ThinkingObject
+            && !calls.is_empty()
+            && !collected.reasoning.is_empty();
+        let mut answer = answer_of(collected.text, calls, collected.truncated);
+        if keep {
+            answer.opaque = opaque(
+                Protocol::OpenAi,
+                json!({"reasoning_content": collected.reasoning}),
+            );
+        }
+        answer
     }
 
     fn models(&self, kind: ProviderKind, body: &Value) -> Vec<ModelInfo> {
@@ -132,26 +174,197 @@ impl Wire for OpenAiWire {
     }
 }
 
+/// Reads a `message` or a streamed `delta`, which have the same shape. Returns whether it
+/// held thinking.
+fn collect(message: &Value, collected: &mut Collected) -> bool {
+    if let Some(content) = message.get("content").and_then(Value::as_str) {
+        collected.text.push_str(content);
+    }
+    let calls = message.get("tool_calls").and_then(Value::as_array);
+    for call in calls.into_iter().flatten() {
+        collect_call(call, collected);
+    }
+    // Reasoning models put their thinking in a field with no agreed name.
+    let mut thinking = false;
+    if let Some(piece) = ["reasoning_content", "reasoning"]
+        .iter()
+        .filter_map(|field| message.get(*field).and_then(Value::as_str))
+        .find(|piece| !piece.is_empty())
+    {
+        collected.reasoning.push_str(piece);
+        thinking = true;
+    }
+    thinking
+}
+
+/// A call arrives whole or in pieces that share an index. Not every service numbers them;
+/// a new id then starts the next call.
+fn collect_call(call: &Value, collected: &mut Collected) {
+    fn text(value: Option<&Value>) -> &str {
+        value.and_then(Value::as_str).unwrap_or_default()
+    }
+    let id = text(call.get("id"));
+    let index = match call.get("index").and_then(Value::as_u64) {
+        Some(index) => index,
+        None => match collected.calls.last() {
+            Some(last) if id.is_empty() || id == last.id => last.index,
+            Some(last) => last.index + 1,
+            None => 0,
+        },
+    };
+    let position = match collected.calls.iter().position(|call| call.index == index) {
+        Some(position) => position,
+        None => {
+            collected.calls.push(PendingCall {
+                index,
+                ..PendingCall::default()
+            });
+            collected.calls.len() - 1
+        }
+    };
+    let pending = &mut collected.calls[position];
+    if !id.is_empty() {
+        pending.id = id.to_string();
+    }
+    let name = text(call.pointer("/function/name"));
+    if !name.is_empty() {
+        pending.name = name.to_string();
+    }
+    match call.pointer("/function/arguments") {
+        Some(Value::String(piece)) => pending.arguments.push_str(piece),
+        // Some gateways send the object itself.
+        Some(whole @ Value::Object(_)) => pending.arguments = whole.to_string(),
+        _ => {}
+    }
+    if let Some(extra) = call.get("extra_content") {
+        pending.extra = Some(extra.clone());
+    }
+}
+
+/// An `f32` as the number its caller wrote, not as its nearest `f64`.
+pub(super) fn number(value: f32) -> Value {
+    value
+        .to_string()
+        .parse::<f64>()
+        .map_or(Value::Null, Value::from)
+}
+
+fn response_format(request: &ChatRequest, tuning: &Tuning) -> Option<Value> {
+    let object = || json!({"type": "json_object"});
+    match (&request.response_format, tuning.json) {
+        (ResponseFormat::Text, _) => None,
+        (ResponseFormat::Json, 0) => Some(object()),
+        (ResponseFormat::JsonSchema { name, schema }, 0) => Some(json!({
+            "type": "json_schema",
+            "json_schema": {"name": name, "strict": true, "schema": schema},
+        })),
+        (ResponseFormat::JsonSchema { .. }, 1) => Some(object()),
+        _ => None,
+    }
+}
+
+fn add_tools(body: &mut Value, request: &ChatRequest, tuning: &Tuning) {
+    if request.tools.is_empty() {
+        return;
+    }
+    let only = match &request.tool_choice {
+        ToolChoice::Named(name) if tuning.choice == Tuning::CHOICE_ONLY_TOOL => Some(name),
+        _ => None,
+    };
+    body["tools"] = request
+        .tools
+        .iter()
+        .filter(|tool| only.is_none_or(|name| *name == tool.name))
+        .map(|tool| {
+            json!({"type": "function", "function": {
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
+            }})
+        })
+        .collect();
+    let choice = match &request.tool_choice {
+        _ if tuning.choice == Tuning::CHOICE_IN_WORDS => return,
+        ToolChoice::Auto => return,
+        ToolChoice::None => json!("none"),
+        ToolChoice::Required => json!("required"),
+        ToolChoice::Named(_) if only.is_some() => json!("required"),
+        ToolChoice::Named(name) => json!({"type": "function", "function": {"name": name}}),
+    };
+    body["tool_choice"] = choice;
+}
+
+/// Adds one message of the conversation; the results of tools become messages of their own.
+///
 /// A plain prompt stays a string: a gateway that has never seen the list form keeps
 /// answering the requests it always did.
-fn message(message: &Message) -> Value {
+fn push_message(messages: &mut Vec<Value>, message: &Message) {
     let role = match message.role {
         Role::User => "user",
         Role::Assistant => "assistant",
     };
+    let mut content = Vec::new();
+    let mut calls = Vec::new();
+    let mut carried = None;
+    for part in &message.parts {
+        match part {
+            Part::Text(text) => content.push(json!({"type": "text", "text": text})),
+            Part::Image(image) => {
+                content.push(json!({"type": "image_url", "image_url": {"url": image.data_url()}}))
+            }
+            Part::ToolCall(call) => {
+                let arguments = match &call.arguments {
+                    Value::String(raw) => raw.clone(),
+                    value => value.to_string(),
+                };
+                let mut entry = json!({
+                    "id": call.id,
+                    "type": "function",
+                    "function": {"name": call.name, "arguments": arguments},
+                });
+                if let Some(extra) = &call.extra {
+                    entry["extra_content"] = extra.clone();
+                }
+                calls.push(entry);
+            }
+            Part::ToolResult(result) => {
+                // There is no flag for a failure, so the text has to say it.
+                let text = if result.is_error {
+                    format!("Error: {}", result.content)
+                } else {
+                    result.content.clone()
+                };
+                messages
+                    .push(json!({"role": "tool", "tool_call_id": result.call_id, "content": text}));
+            }
+            Part::Opaque(opaque) if opaque.protocol == Protocol::OpenAi => {
+                carried = opaque.data.as_object();
+            }
+            Part::Opaque(_) => {}
+        }
+    }
+    if content.is_empty() && calls.is_empty() {
+        return;
+    }
     let content = match message.parts.as_slice() {
         [Part::Text(text)] => Value::from(text.clone()),
-        parts => parts
+        _ if content.is_empty() => Value::Null,
+        // An assistant turn is text; the list form is for what a user shows.
+        _ if message.role == Role::Assistant => content
             .iter()
-            .map(|part| match part {
-                Part::Text(text) => json!({"type": "text", "text": text}),
-                Part::Image(image) => {
-                    json!({"type": "image_url", "image_url": {"url": image.data_url()}})
-                }
-            })
-            .collect(),
+            .filter_map(|part| part["text"].as_str())
+            .collect::<String>()
+            .into(),
+        _ => content.into(),
     };
-    json!({"role": role, "content": content})
+    let mut entry = json!({"role": role, "content": content});
+    if !calls.is_empty() {
+        entry["tool_calls"] = calls.into();
+    }
+    for (field, value) in carried.into_iter().flatten() {
+        entry[field] = value.clone();
+    }
+    messages.push(entry);
 }
 
 /// Reads a `{"data": [...]}` model list, the shape OpenAI and Anthropic share. Models that
@@ -219,10 +432,10 @@ fn flag(model: &Map<String, Value>, name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::Image;
+    use crate::{Image, Tool};
 
     fn body(kind: ProviderKind, request: &ChatRequest, variant: Variant) -> Value {
-        OpenAiWire.body(kind, request, variant, false, None)
+        OpenAiWire.body(kind, request, variant, false, &Tuning::default())
     }
 
     #[test]
@@ -295,7 +508,12 @@ mod tests {
 
     #[test]
     fn tells_thinking_apart_from_the_answer() {
-        let delta = |json: &str| OpenAiWire.delta(&serde_json::from_str(json).unwrap());
+        let delta = |json: &str| {
+            OpenAiWire.delta(
+                &serde_json::from_str(json).unwrap(),
+                &mut Collected::default(),
+            )
+        };
         assert_eq!(
             delta(r#"{"choices":[{"delta":{"content":"Hi"}}]}"#),
             Some(Delta::Text("Hi".into()))
@@ -316,19 +534,122 @@ mod tests {
     }
 
     #[test]
+    fn puts_a_call_together_from_its_pieces() {
+        let mut collected = Collected::default();
+        for piece in [
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"f","arguments":""}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"x\":"}}]}}]}"#,
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"1}"}}]}}]}"#,
+            // Unnumbered and whole, as some services send it.
+            r#"{"choices":[{"delta":{"tool_calls":[{"id":"b","function":{"name":"g","arguments":"oops"},"extra_content":{"sig":"s"}}]},"finish_reason":"length"}]}"#,
+        ] {
+            OpenAiWire.delta(&serde_json::from_str(piece).unwrap(), &mut collected);
+        }
+        let answer = OpenAiWire.finish(ProviderKind::Gemini, collected);
+        assert!(answer.truncated);
+        let [first, second] = answer.tool_calls.as_slice() else {
+            panic!("{answer:?}");
+        };
+        assert_eq!((first.id.as_str(), first.name.as_str()), ("a", "f"));
+        assert_eq!(first.arguments, json!({"x": 1}));
+        assert_eq!(second.arguments, json!("oops"));
+
+        // Sent back with the signature, and the results as messages of their own.
+        let request = ChatRequest::user("m", "p")
+            .with_message(answer.message())
+            .with_tool_results([first.result("one"), second.failure("no")]);
+        let messages = &body(ProviderKind::Gemini, &request, Variant::SILENT)["messages"];
+        assert_eq!(messages[1]["content"], Value::Null);
+        assert_eq!(
+            messages[1]["tool_calls"][0]["function"]["arguments"],
+            "{\"x\":1}"
+        );
+        assert_eq!(
+            messages[1]["tool_calls"][1]["function"]["arguments"],
+            "oops"
+        );
+        assert_eq!(messages[1]["tool_calls"][1]["extra_content"]["sig"], "s");
+        assert_eq!(
+            messages[2],
+            json!({"role": "tool", "tool_call_id": "a", "content": "one"})
+        );
+        assert_eq!(messages[3]["content"], "Error: no");
+        assert_eq!(messages.as_array().map(Vec::len), Some(4));
+    }
+
+    #[test]
+    fn deepseek_gets_its_thinking_back_with_a_call() {
+        let body_of = json!({"choices":[{"message":{"content":null,"reasoning_content":"hm",
+            "tool_calls":[{"id":"a","function":{"name":"f","arguments":"{}"}}]}}]});
+        let turn = |kind| {
+            let collected = OpenAiWire.answer(&body_of).unwrap();
+            let request = ChatRequest::user("m", "p")
+                .with_message(OpenAiWire.finish(kind, collected).message());
+            body(kind, &request, Variant::SILENT)["messages"][1].clone()
+        };
+        assert_eq!(turn(ProviderKind::DeepSeek)["reasoning_content"], "hm");
+        assert!(turn(ProviderKind::Groq).get("reasoning_content").is_none());
+    }
+
+    #[test]
+    fn spells_the_settings_and_the_tools() {
+        let request = ChatRequest::user("m", "p")
+            .with_temperature(0.2)
+            .with_max_tokens(100)
+            .with_json_schema("answer", json!({"type": "object"}))
+            .with_tool(Tool::new("f", "does", json!({"type": "object"})))
+            .with_tool_choice(ToolChoice::Named("f".into()));
+        let spelled = body(ProviderKind::OpenAi, &request, Variant::SILENT);
+        assert_eq!(spelled["temperature"].to_string(), "0.2");
+        assert_eq!(spelled["max_tokens"], 100);
+        assert_eq!(spelled["response_format"]["json_schema"]["strict"], true);
+        assert_eq!(spelled["tools"][0]["function"]["name"], "f");
+        assert_eq!(spelled["tool_choice"]["function"]["name"], "f");
+        assert_eq!(spelled["messages"][0]["role"], "system");
+
+        let mut tuning = Tuning::default();
+        for refusal in [
+            "Unsupported value: 'temperature' does not support 0.2 with this model.",
+            "Unsupported parameter: 'max_tokens'. Use 'max_completion_tokens' instead.",
+            "Invalid tool_choice type: 'object'.",
+            "'response_format.type' of json_schema is not available",
+        ] {
+            assert!(tuning.adjust(&OpenAiWire, &request, refusal), "{refusal}");
+        }
+        let respelled = OpenAiWire.body(
+            ProviderKind::OpenAi,
+            &request,
+            Variant::SILENT,
+            false,
+            &tuning,
+        );
+        assert!(respelled.get("temperature").is_none() && respelled.get("max_tokens").is_none());
+        assert_eq!(respelled["max_completion_tokens"], 100);
+        assert_eq!(respelled["tool_choice"], "required");
+        assert_eq!(respelled["response_format"], json!({"type": "json_object"}));
+        assert!(!tuning.adjust(&OpenAiWire, &request, "temperature must be at most 2"));
+        assert!(!tuning.adjust(&OpenAiWire, &request, "Rate limit exceeded."));
+    }
+
+    #[test]
     fn reads_the_answer_and_reports_an_empty_one() {
-        let answer = |json: &str| OpenAiWire.answer(&serde_json::from_str(json).unwrap());
+        let answer = |json: &str| {
+            OpenAiWire
+                .answer(&serde_json::from_str(json).unwrap())
+                .map(|collected| collected.text.trim().to_string())
+        };
         assert_eq!(
             answer(r#"{"choices":[{"message":{"content":"Hello"}}]}"#),
             Ok("Hello".into())
         );
+        assert_eq!(answer(r#"{"choices":[]}"#), Err(Error::Empty));
+        assert_eq!(answer(r#"{}"#), Err(Error::Empty));
+        // Nothing in them; the client reports these as empty.
         for empty in [
-            r#"{"choices":[]}"#,
-            r#"{}"#,
             r#"{"choices":[{"message":{"content":"  "}}]}"#,
             r#"{"choices":[{"message":{"content":null}}]}"#,
         ] {
-            assert_eq!(answer(empty), Err(Error::Empty), "{empty}");
+            assert_eq!(answer(empty), Ok(String::new()), "{empty}");
         }
     }
 

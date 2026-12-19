@@ -2,21 +2,26 @@
 
 use serde_json::{json, Value};
 
-use super::{bearer, trimmed, Delta, Variant, Wire};
+use super::{answer_of, bearer, openai, trimmed, Collected, Delta, Tuning, Variant, Wire};
 use crate::diagnosis::{message_of, shorten};
 use crate::model::sort_models;
-use crate::{ChatRequest, Error, ModelInfo, Part, ProviderKind, ReasoningLevel, Role};
+use crate::{
+    Answer, ChatRequest, Error, ModelInfo, Part, ProviderKind, ReasoningLevel, ResponseFormat, Role,
+};
 
 pub(super) struct LmStudioWire;
 
-/// Users often paste the OpenAI compatible address, so a version suffix is dropped.
-fn endpoint(base: &str, path: &str) -> String {
+/// The server itself. Users often paste the OpenAI compatible address, so a version suffix
+/// is dropped.
+fn root(base: &str) -> &str {
     let base = trimmed(base);
-    let base = base
-        .strip_suffix("/api/v1")
+    base.strip_suffix("/api/v1")
         .or_else(|| base.strip_suffix("/v1"))
-        .unwrap_or(base);
-    format!("{base}/api/v1/{path}")
+        .unwrap_or(base)
+}
+
+fn endpoint(base: &str, path: &str) -> String {
+    format!("{}/api/v1/{path}", root(base))
 }
 
 impl Wire for LmStudioWire {
@@ -38,7 +43,7 @@ impl Wire for LmStudioWire {
         request: &ChatRequest,
         variant: Variant,
         stream: bool,
-        max_tokens: Option<u32>,
+        tuning: &Tuning,
     ) -> Value {
         let mut body = json!({
             "model": request.model,
@@ -53,13 +58,18 @@ impl Wire for LmStudioWire {
         if let Some(effort) = variant.effort {
             body["reasoning"] = effort.into();
         }
-        if let Some(limit) = max_tokens {
+        if let Some(temperature) = request.temperature {
+            if !tuning.without_temperature {
+                body["temperature"] = openai::number(temperature);
+            }
+        }
+        if let Some(limit) = request.max_tokens.or(tuning.limit) {
             body["max_output_tokens"] = limit.into();
         }
         body
     }
 
-    fn answer(&self, body: &Value) -> Result<String, Error> {
+    fn answer(&self, body: &Value) -> Result<Collected, Error> {
         if let Some(reported) = message_of(body) {
             return Err(Error::Service(reported));
         }
@@ -67,31 +77,43 @@ impl Wire for LmStudioWire {
             .get("output")
             .and_then(Value::as_array)
             .ok_or_else(|| Error::Service(shorten(&body.to_string())))?;
-        let text: String = output
+        let text = output
             .iter()
             .filter(|item| item["type"] == "message")
             .filter_map(|item| item["content"].as_str())
             .collect();
-        if text.trim().is_empty() {
-            Err(Error::Empty)
-        } else {
-            Ok(text)
-        }
+        Ok(Collected {
+            text,
+            output_tokens: body
+                .pointer("/stats/total_output_tokens")
+                .and_then(Value::as_u64),
+            ..Collected::default()
+        })
     }
 
-    fn delta(&self, payload: &Value) -> Option<Delta> {
+    fn delta(&self, payload: &Value, collected: &mut Collected) -> Option<Delta> {
         match payload.get("type").and_then(Value::as_str)? {
-            "message.delta" => payload
-                .get("content")
-                .and_then(Value::as_str)
-                .filter(|content| !content.is_empty())
-                .map(|content| Delta::Text(content.to_string())),
+            "message.delta" => {
+                let content = payload.get("content").and_then(Value::as_str)?;
+                collected.text.push_str(content);
+                (!content.is_empty()).then(|| Delta::Text(content.to_string()))
+            }
             "reasoning.start" | "reasoning.delta" => Some(Delta::Thinking),
+            "chat.end" => {
+                collected.output_tokens = payload
+                    .pointer("/result/stats/total_output_tokens")
+                    .and_then(Value::as_u64);
+                None
+            }
             "error" => Some(Delta::Failure(
                 message_of(payload).unwrap_or_else(|| shorten(&payload.to_string())),
             )),
             _ => None,
         }
+    }
+
+    fn finish(&self, _kind: ProviderKind, collected: Collected) -> Answer {
+        answer_of(collected.text, Vec::new(), collected.truncated)
     }
 
     fn models(&self, _kind: ProviderKind, body: &Value) -> Vec<ModelInfo> {
@@ -160,6 +182,66 @@ impl Wire for LmStudioWire {
     }
 }
 
+/// The OpenAI compatible endpoint of the same server, for what the native API lacks.
+pub(super) struct LmStudioCompatWire;
+
+impl Wire for LmStudioCompatWire {
+    fn chat_url(&self, base: &str) -> String {
+        openai::OpenAiWire.chat_url(&format!("{}/v1", root(base)))
+    }
+
+    fn models_url(&self, base: &str) -> String {
+        LmStudioWire.models_url(base)
+    }
+
+    fn headers(&self, kind: ProviderKind, api_key: &str) -> Vec<(&'static str, String)> {
+        LmStudioWire.headers(kind, api_key)
+    }
+
+    fn body(
+        &self,
+        kind: ProviderKind,
+        request: &ChatRequest,
+        variant: Variant,
+        stream: bool,
+        tuning: &Tuning,
+    ) -> Value {
+        let mut body = openai::OpenAiWire.body(kind, request, variant, stream, tuning);
+        // It has schemas and no plain JSON mode, so any object is the schema for that.
+        if request.response_format == ResponseFormat::Json && tuning.json == 0 {
+            body["response_format"] = json!({"type": "json_schema", "json_schema": {
+                "name": "answer", "schema": {"type": "object"}
+            }});
+        }
+        body
+    }
+
+    fn answer(&self, body: &Value) -> Result<Collected, Error> {
+        openai::OpenAiWire.answer(body)
+    }
+
+    fn delta(&self, payload: &Value, collected: &mut Collected) -> Option<Delta> {
+        openai::OpenAiWire.delta(payload, collected)
+    }
+
+    fn finish(&self, kind: ProviderKind, collected: Collected) -> Answer {
+        openai::OpenAiWire.finish(kind, collected)
+    }
+
+    fn models(&self, kind: ProviderKind, body: &Value) -> Vec<ModelInfo> {
+        LmStudioWire.models(kind, body)
+    }
+
+    fn reasoning_chain(
+        &self,
+        kind: ProviderKind,
+        level: ReasoningLevel,
+        model: Option<&ModelInfo>,
+    ) -> Vec<Variant> {
+        openai::OpenAiWire.reasoning_chain(kind, level, model)
+    }
+}
+
 /// A single prompt is a string; anything richer is a list of typed items. The API takes one
 /// turn per request, so earlier turns are folded into the text.
 fn input(request: &ChatRequest) -> Value {
@@ -177,12 +259,18 @@ fn input(request: &ChatRequest) -> Value {
                 Role::User => "User",
                 Role::Assistant => "Assistant",
             };
-            message.parts.iter().map(move |part| match part {
+            let shown = message
+                .parts
+                .iter()
+                .filter(|part| matches!(part, Part::Text(_) | Part::Image(_)));
+            shown.map(move |part| match part {
                 Part::Text(text) if history => {
                     json!({"type": "text", "content": format!("{speaker}: {text}")})
                 }
                 Part::Text(text) => json!({"type": "text", "content": text}),
                 Part::Image(image) => json!({"type": "image", "data_url": image.data_url()}),
+                // Requests with tools take the other endpoint.
+                Part::ToolCall(_) | Part::ToolResult(_) | Part::Opaque(_) => Value::Null,
             })
         })
         .collect()
@@ -190,6 +278,7 @@ fn input(request: &ChatRequest) -> Value {
 
 #[cfg(test)]
 mod tests {
+    use super::super::Protocol;
     use super::*;
     use crate::Image;
 
@@ -210,7 +299,8 @@ mod tests {
     #[test]
     fn spells_the_request() {
         let body = |request: &ChatRequest, variant| {
-            LmStudioWire.body(ProviderKind::LmStudio, request, variant, false, None)
+            let tuning = Tuning::default();
+            LmStudioWire.body(ProviderKind::LmStudio, request, variant, false, &tuning)
         };
         let plain = ChatRequest::user("m", "p");
         assert_eq!(
@@ -270,7 +360,12 @@ mod tests {
 
     #[test]
     fn reads_the_stream_events_and_the_answer() {
-        let delta = |json: &str| LmStudioWire.delta(&serde_json::from_str(json).unwrap());
+        let delta = |json: &str| {
+            LmStudioWire.delta(
+                &serde_json::from_str(json).unwrap(),
+                &mut Collected::default(),
+            )
+        };
         assert_eq!(
             delta(r#"{"type":"message.delta","content":"Hi"}"#),
             Some(Delta::Text("Hi".into()))
@@ -288,6 +383,31 @@ mod tests {
             {"type": "reasoning", "content": "hm"},
             {"type": "message", "content": "Hello"}
         ]});
-        assert_eq!(LmStudioWire.answer(&answer), Ok("Hello".into()));
+        let collected = LmStudioWire.answer(&answer).unwrap();
+        assert_eq!(collected.text, "Hello");
+    }
+
+    #[test]
+    fn what_the_native_api_lacks_goes_to_the_compatible_one() {
+        let plain = ChatRequest::user("m", "p")
+            .with_temperature(0.0)
+            .with_max_tokens(5);
+        let url = |request: &ChatRequest| {
+            Protocol::LmStudio
+                .wire_for(request)
+                .chat_url("http://host:1/v1")
+        };
+        assert_eq!(url(&plain), "http://host:1/api/v1/chat");
+        let json = plain.with_json();
+        assert_eq!(url(&json), "http://host:1/v1/chat/completions");
+        let body = LmStudioCompatWire.body(
+            ProviderKind::LmStudio,
+            &json,
+            Variant::SILENT,
+            false,
+            &Tuning::default(),
+        );
+        assert_eq!(body["response_format"]["type"], "json_schema");
+        assert_eq!(body["max_tokens"], 5);
     }
 }

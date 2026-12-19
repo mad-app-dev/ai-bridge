@@ -8,9 +8,10 @@ use futures_util::StreamExt as _;
 use serde_json::Value;
 
 use crate::diagnosis::{from_status, shorten};
-use crate::protocol::{Delta, Variant, Wire};
+use crate::protocol::{Collected, Delta, Tuning, Variant, Wire};
 use crate::{
-    ChatRequest, Error, Image, ModelInfo, ProxyConfig, ReasoningLevel, Service, StreamEvent,
+    Answer, ChatRequest, Error, Image, ModelInfo, ProxyConfig, ReasoningLevel, ResponseFormat,
+    Service, StreamEvent,
 };
 
 const PROBE_PROMPT: &str = "Reply with the single word OK and nothing else.";
@@ -79,8 +80,17 @@ pub struct Probe {
     pub answer: String,
 }
 
-/// How far down its chain a model has pushed a request, so the next one starts there.
-type Refusals = HashMap<(String, String, ReasoningLevel), usize>;
+/// What a model has pushed a request to, so the next one starts there.
+#[derive(Debug, Clone, Copy, Default)]
+struct Refusal {
+    /// How far down its chain of reasoning spellings.
+    variant: usize,
+    without_temperature: bool,
+    completion_tokens: bool,
+}
+
+/// By address, model and level.
+type Refusals = HashMap<(String, String, ReasoningLevel), Refusal>;
 
 /// The client. Cloning is cheap and clones share what was learnt about models.
 #[derive(Debug, Clone, Default)]
@@ -107,16 +117,33 @@ impl AiClient {
         }
     }
 
-    /// Sends the request and returns the whole answer. Pieces of a streamed answer are
-    /// also passed to `on_event` as they arrive.
+    /// Sends the request and returns the text of the answer. Pieces of a streamed answer
+    /// are also passed to `on_event` as they arrive. A request with tools is better sent
+    /// with [`AiClient::complete`]: here an answer of calls alone counts as empty.
     pub async fn chat(
         &self,
         connection: &Connection<'_>,
         request: &ChatRequest,
-        mut on_event: impl FnMut(StreamEvent) + Send,
+        on_event: impl FnMut(StreamEvent) + Send,
     ) -> Result<String, Error> {
-        let exchange = self.exchange(*connection, self.timeouts.connect, self.timeouts.read)?;
+        let answer = self.complete(connection, request, on_event).await?;
+        if answer.text.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(answer.text)
+        }
+    }
+
+    /// Like [`AiClient::chat`], returning everything the model answered with.
+    pub async fn complete(
+        &self,
+        connection: &Connection<'_>,
+        request: &ChatRequest,
+        mut on_event: impl FnMut(StreamEvent) + Send,
+    ) -> Result<Answer, Error> {
+        let mut exchange = self.exchange(*connection, self.timeouts.connect, self.timeouts.read)?;
         let service = connection.service;
+        exchange.wire = service.kind().protocol().wire_for(request);
         let stream = request
             .stream
             .unwrap_or_else(|| service.can_model_stream(&request.model));
@@ -126,17 +153,27 @@ impl AiClient {
             request.model.clone(),
             request.reasoning,
         );
-        let start = self
+        let refused = self
             .refusals
             .lock()
-            .map(|refusals| refusals.get(&key).copied().unwrap_or(0))
-            .unwrap_or(0)
-            .min(chain.len() - 1);
+            .ok()
+            .and_then(|refusals| refusals.get(&key).copied())
+            .unwrap_or_default();
+        let remember = |change: &dyn Fn(&mut Refusal)| {
+            if let Ok(mut refusals) = self.refusals.lock() {
+                change(refusals.entry(key.clone()).or_default());
+            }
+        };
 
-        let mut index = start;
-        loop {
+        let mut tuning = Tuning {
+            without_temperature: refused.without_temperature,
+            completion_tokens: refused.completion_tokens,
+            ..Tuning::default()
+        };
+        let mut index = refused.variant.min(chain.len() - 1);
+        let outcome = loop {
             match exchange
-                .send(request, chain[index], stream, &mut on_event)
+                .send(request, chain[index], stream, &mut tuning, &mut on_event)
                 .await
             {
                 Err(Error::NoReasoning(reason)) if index + 1 < chain.len() => {
@@ -147,13 +184,18 @@ impl AiClient {
                         chain[index + 1]
                     );
                     index += 1;
-                    if let Ok(mut refusals) = self.refusals.lock() {
-                        refusals.insert(key.clone(), index);
-                    }
+                    remember(&|refusal| refusal.variant = index);
                 }
-                outcome => return outcome,
+                outcome => break outcome,
             }
+        };
+        if tuning.without_temperature || tuning.completion_tokens {
+            remember(&|refusal| {
+                refusal.without_temperature = tuning.without_temperature;
+                refusal.completion_tokens = tuning.completion_tokens;
+            });
         }
+        in_format(outcome?, &request.response_format)
     }
 
     /// The spellings of the reasoning switch for this request, never empty.
@@ -245,8 +287,9 @@ impl AiClient {
                 &[Variant::SILENT]
             };
             for variant in variants {
+                let mut tuning = Tuning::default();
                 match exchange
-                    .send(&request, *variant, streaming, &mut |_| {})
+                    .send(&request, *variant, streaming, &mut tuning, &mut |_| {})
                     .await
                 {
                     Ok(answer) => {
@@ -254,7 +297,7 @@ impl AiClient {
                             reasoning,
                             streaming,
                             vision,
-                            answer,
+                            answer: answer.text,
                         })
                     }
                     // Only an objection to the request is worth another spelling: a bad
@@ -329,19 +372,20 @@ impl Exchange<'_> {
         }
     }
 
-    /// One request with one spelling of the reasoning switch.
+    /// One request with one spelling of the reasoning switch, asked again for as long as
+    /// the refusal names something `tuning` can give up.
     async fn send(
         &self,
         request: &ChatRequest,
         variant: Variant,
         stream: bool,
+        tuning: &mut Tuning,
         on_event: &mut (impl FnMut(StreamEvent) + Send),
-    ) -> Result<String, Error> {
+    ) -> Result<Answer, Error> {
         let kind = self.connection.service.kind();
         let url = self.wire.chat_url(&self.connection.service.url);
-        let mut limit = None;
         let response = loop {
-            let body = self.wire.body(kind, request, variant, stream, limit);
+            let body = self.wire.body(kind, request, variant, stream, tuning);
             let response = self
                 .prepare(self.http.post(&url))
                 .json(&body)
@@ -356,23 +400,48 @@ impl Exchange<'_> {
                 .text()
                 .await
                 .map_err(|error| self.transport_error(error))?;
-            match self.wire.smaller_output_limit(&body) {
-                Some(smaller) if limit.is_none() && status == 400 => limit = Some(smaller),
-                _ => return Err(from_status(status, &body)),
+            if matches!(status, 400 | 422) && tuning.adjust(self.wire, request, &body) {
+                log::info!(
+                    "the model {} refused a setting, asking again: {}",
+                    request.model,
+                    shorten(&body)
+                );
+                continue;
             }
+            return Err(from_status(status, &body));
         };
 
-        if !stream {
+        let mut collected = if stream {
+            self.read_stream(response, on_event).await?
+        } else {
             let body = response
                 .text()
                 .await
                 .map_err(|error| self.transport_error(error))?;
             let parsed: Value =
                 serde_json::from_str(&body).map_err(|_| Error::Service(shorten(&body)))?;
-            return self.wire.answer(&parsed);
+            self.wire.answer(&parsed)?
+        };
+        if let (Some(used), Some(limit)) = (collected.output_tokens, request.max_tokens) {
+            collected.truncated |= used >= u64::from(limit);
         }
+        if collected.text.trim().is_empty() {
+            collected.text.clear();
+        }
+        let answer = self.wire.finish(kind, collected);
+        if answer.text.is_empty() && answer.tool_calls.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(answer)
+        }
+    }
 
-        let mut answer = String::new();
+    async fn read_stream(
+        &self,
+        response: reqwest::Response,
+        on_event: &mut (impl FnMut(StreamEvent) + Send),
+    ) -> Result<Collected, Error> {
+        let mut collected = Collected::default();
         let mut thinking_reported = false;
         let mut pending: Vec<u8> = Vec::new();
         let mut chunks = response.bytes_stream();
@@ -390,12 +459,10 @@ impl Exchange<'_> {
             }
             while let Some(end) = pending.iter().position(|&byte| byte == b'\n') {
                 let line: Vec<u8> = pending.drain(..=end).collect();
-                match self.delta_of(&String::from_utf8_lossy(&line)) {
-                    Some(Delta::Text(piece)) => {
-                        answer.push_str(&piece);
-                        on_event(StreamEvent::Chunk(piece));
-                    }
-                    Some(Delta::Thinking) if answer.is_empty() && !thinking_reported => {
+                let answered = !collected.text.is_empty();
+                match self.delta_of(&String::from_utf8_lossy(&line), &mut collected) {
+                    Some(Delta::Text(piece)) => on_event(StreamEvent::Chunk(piece)),
+                    Some(Delta::Thinking) if !answered && !thinking_reported => {
                         thinking_reported = true;
                         on_event(StreamEvent::Thinking);
                     }
@@ -404,18 +471,42 @@ impl Exchange<'_> {
                 }
             }
         }
-        if answer.is_empty() {
-            Err(Error::Empty)
-        } else {
-            Ok(answer)
-        }
+        Ok(collected)
     }
 
-    fn delta_of(&self, line: &str) -> Option<Delta> {
+    fn delta_of(&self, line: &str, collected: &mut Collected) -> Option<Delta> {
         let payload = line.strip_prefix("data:")?.trim();
         if payload.is_empty() || payload == "[DONE]" {
             return None;
         }
-        self.wire.delta(&serde_json::from_str(payload).ok()?)
+        self.wire
+            .delta(&serde_json::from_str(payload).ok()?, collected)
     }
+}
+
+/// Holds an answer to the format asked for. Calls come with whatever text the model likes.
+fn in_format(mut answer: Answer, format: &ResponseFormat) -> Result<Answer, Error> {
+    if *format == ResponseFormat::Text || !answer.tool_calls.is_empty() {
+        return Ok(answer);
+    }
+    let text = unfenced(&answer.text);
+    let value: Option<Value> = serde_json::from_str(text).ok();
+    let fits = value.is_some_and(|value| *format != ResponseFormat::Json || value.is_object());
+    if !fits {
+        return Err(Error::NotJson(shorten(&answer.text)));
+    }
+    answer.text = text.to_string();
+    Ok(answer)
+}
+
+/// The text without the Markdown code fence models like to put around JSON.
+fn unfenced(text: &str) -> &str {
+    let text = text.trim();
+    let inner = text
+        .strip_prefix("```")
+        .and_then(|rest| rest.strip_suffix("```"))
+        // The rest of the opening line names a language.
+        .and_then(|rest| rest.split_once('\n'))
+        .map(|(_, body)| body.trim());
+    inner.unwrap_or(text)
 }

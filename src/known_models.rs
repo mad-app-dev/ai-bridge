@@ -91,7 +91,7 @@ pub(crate) fn describe(kind: ProviderKind, id: &str) -> Option<ModelInfo> {
                 entry(bare, !matches(&name, GEMINI_WITHOUT_THINKING), true, true)
             }
         }
-        ProviderKind::Claude => entry(id, !matches(&name, CLAUDE_WITHOUT_THINKING), true, true),
+        ProviderKind::Anthropic => entry(id, !matches(&name, CLAUDE_WITHOUT_THINKING), true, true),
         _ => return None,
     })
 }
@@ -166,10 +166,10 @@ mod tests {
 
     #[test]
     fn claude_thinks_from_3_7_on() {
-        assert!(known(ProviderKind::Claude, "claude-3-7-sonnet").reasoning);
-        assert!(known(ProviderKind::Claude, "claude-opus-5-5").reasoning);
+        assert!(known(ProviderKind::Anthropic, "claude-3-7-sonnet").reasoning);
+        assert!(known(ProviderKind::Anthropic, "claude-opus-5-5").reasoning);
         for id in ["claude-3-5-sonnet", "claude-3-haiku-20240307", "claude-2.1"] {
-            let model = known(ProviderKind::Claude, id);
+            let model = known(ProviderKind::Anthropic, id);
             assert!(!model.reasoning && model.vision, "{id}");
         }
     }
